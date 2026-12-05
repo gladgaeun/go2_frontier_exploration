@@ -46,6 +46,8 @@ def main():
     ap.add_argument('--wd', type=float, default=1e-3)
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--folds', type=int, default=5)
+    ap.add_argument('--no-cat-weights', action='store_true',
+                    help='the CV run was trained without --cat-weights (episode weights only)')
     ap.add_argument('--room-margin', type=float, default=0.075)
     ap.add_argument('--room-T', type=float, default=0.1)
     args = ap.parse_args()
@@ -61,7 +63,7 @@ def main():
     for fi, test in enumerate(folds(G, args.folds, args.seed)):
         te = np.isin(G, list(test))
         tr = ~te
-        cw, _, _ = category_weights(cands, set(G[tr]), C, AB, E, G)
+        cw = 1.0 if args.no_cat_weights else category_weights(cands, set(G[tr]), C, AB, E, G)[0]
         mu, sd = X[tr].mean(0), X[tr].std(0) + 1e-6
         Z = np.concatenate([(X - mu) / sd, OH], 1)
         # train_baseline builds each model before fit() seeds: its initial weights come from the

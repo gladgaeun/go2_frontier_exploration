@@ -219,6 +219,7 @@ def generate_launch_description():
         condition=IfCondition(PythonExpression(["'", LaunchConfiguration('floor_switch'), "' != 'off'"])),
         parameters=[{'use_sim_time': True, 'model': LaunchConfiguration('floor_switch_model'),
                      'blip2_address': LaunchConfiguration('blip2_address'),
+                     'sam3_address': LaunchConfiguration('sam3_address'),
                      'record_dir': LaunchConfiguration('record_dir')}])
 
     # Nav2 as in nav2_bringup navigation_launch.py, without the planner_server: the global path

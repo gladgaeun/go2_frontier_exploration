@@ -12,6 +12,8 @@
 #   request : [json {"op": "segment", "width": w, "height": h, "detect": {query: prompt}},
 #              rgb uint8 bytes (h x w x 3)]
 #             | [json {"op": "info"}]
+#             | [json {"op": "scores", "width": w, "height": h, "prompts": {name: prompt}}, rgb bytes]
+#               (floor_switch S2 model: max mask score per prompt, 0 below the noise floor; no masks)
 #   reply   : [json {"ms": inference time, "scores": {class: [mask scores]},
 #                    "detections": [{"query": q, "score": s}]},
 #              class uint8 bytes (h x w), instance masks (np.packbits, ceil(h w / 8) bytes each)]
@@ -67,6 +69,17 @@ class Segmenter:
         self.prompts = [('floor', args.prompt_floor), ('rug', args.prompt_rug), ('stairs', args.prompt_stairs)]
         print(f'[sam3_server] model loaded in {time.time() - t0:.1f} s, GPU memory '
               f'{torch.cuda.memory_allocated() / 1e9:.1f} GB, prompts {dict(self.prompts)}')
+
+    def scores(self, rgb, prompts):
+        """Max mask score of each prompt (0 if SAM3 returns none above its threshold)."""
+        from PIL import Image
+        state = self.proc.set_image(Image.fromarray(rgb))
+        out = {}
+        for name, prompt in prompts.items():
+            self.proc.reset_all_prompts(state)
+            sc = self.proc.set_text_prompt(state=state, prompt=prompt)['scores'].float().cpu().numpy().reshape(-1)
+            out[name] = round(float(sc.max()), 4) if sc.size else 0.0
+        return out
 
     def segment(self, rgb, detect=None):
         """Class image, mask scores per class, and the detections of the `detect` queries
@@ -128,6 +141,10 @@ def main():
             w, h = int(req['width']), int(req['height'])
             rgb = np.frombuffer(parts[1], dtype=np.uint8).reshape(h, w, 3)
             t0 = time.time()
+            if req.get('op') == 'scores':
+                sc = seg.scores(rgb, req['prompts'])
+                sock.send_multipart([json.dumps({'ms': 1e3 * (time.time() - t0), 'scores': sc}).encode(), b''])
+                continue
             cls, scores, dets = seg.segment(rgb, req.get('detect'))
             ms = 1e3 * (time.time() - t0)
             hdr = {'ms': ms, 'scores': scores, 'detections': [{'query': q, 'score': round(s, 4)} for q, s, _ in dets]}
