@@ -56,18 +56,26 @@ def reader(proc, log_path, q):
 
 
 def stop(proc, name, timeout=20.0):
-    if proc is None or proc.poll() is not None:
+    if proc is None:
         return
-    for sig, wait in ((signal.SIGINT, timeout), (signal.SIGTERM, 5.0), (signal.SIGKILL, 5.0)):
-        try:
-            os.killpg(proc.pid, sig)
-        except ProcessLookupError:
-            return
-        try:
-            proc.wait(wait)
-            return
-        except subprocess.TimeoutExpired:
-            print(f'  {name} still running after {sig.name}')
+    if proc.poll() is None:
+        for sig, wait in ((signal.SIGINT, timeout), (signal.SIGTERM, 5.0), (signal.SIGKILL, 5.0)):
+            try:
+                os.killpg(proc.pid, sig)
+            except ProcessLookupError:
+                return
+            try:
+                proc.wait(wait)
+                break
+            except subprocess.TimeoutExpired:
+                print(f'  {name} still running after {sig.name}')
+    # the launch can exit with a node of its group still alive (an explore_executor_node stuck
+    # in its Nav2 wait loop after the context was shut down); kill what is left of the group
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+        print(f'  {name}: killed processes left in its group')
+    except ProcessLookupError:
+        pass
 
 
 def last_pose(traj):
