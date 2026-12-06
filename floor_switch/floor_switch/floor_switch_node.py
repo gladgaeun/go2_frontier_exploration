@@ -43,7 +43,8 @@ from visualization_msgs.msg import Marker, MarkerArray
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from floor_switch.features import FloorFeatures
-from floor_switch.model import PModel
+from floor_switch.model import load as load_model
+from floor_switch.objects import OBJECTS, ObjectMap, prompt as obj_prompt
 from floor_switch.rooms import PROMPTS, RoomMap, optical_points
 from floor_switch.rule import SwitchRule, stair_distance
 
@@ -65,13 +66,19 @@ class FloorSwitchNode(Node):
     def __init__(self):
         super().__init__('floor_switch')
         p = self.declare_parameter
-        self.model = PModel(str(p('model', '').value))
+        self.model = load_model(str(p('model', '').value))
+        self.struct = self.model.kind == 'struct'
         r = self.model.meta['rule']
         self.rule = SwitchRule(r['X'], r['tau'], r['actions_per_metre'], r['climb_p75'] + r['margin'],
                                float(p('max_actions', 500.0).value))
-        rm = self.model.meta['rooms']
+        rm = self.model.meta.get('rooms') or {'T': 0.1, 'res': 0.05, 'margin': 0.075}
         self.T = float(rm['T'])
-        self.rooms = RoomMap([self.T], res=float(rm['res']), margin_min=float(rm['margin']))
+        self.rooms = None if self.struct else RoomMap([self.T], res=float(rm['res']), margin_min=float(rm['margin']))
+        if self.struct:
+            assert list(self.model.objects) == list(OBJECTS), 'object columns of the model'
+            self.objmap = ObjectMap(period=float(self.model.meta['objects_sam3']['period_s']))
+            self.sam3_address = str(p('sam3_address', 'tcp://127.0.0.1:5557').value)
+            self.obj_jobs = queue.Queue(maxsize=2)
         self.map_frame = str(p('map_frame', 'map').value)
         self.base_frame = str(p('base_frame', 'base_link').value)
         self.stride = int(p('depth_stride', 4).value)
@@ -102,12 +109,16 @@ class FloorSwitchNode(Node):
             self.recorder = Recorder(self, 'floor_switch', str(p('record_dir', '').value))
         self.ctx = zmq.Context()
         self.sock = None
-        self._connect()
+        if not self.struct:
+            self._connect()
         threading.Thread(target=self._worker, daemon=True).start()
+        if self.struct:
+            threading.Thread(target=self._obj_worker, daemon=True).start()
         self.get_logger().info(
             f'floor switch v0: {self.model.meta["model"]}; switch ready when the last {self.rule.X} p '
             f'< {self.rule.tau:.2f} and actions left >= {self.rule.k:.2f} x stairs (m) + {self.rule.fixed:.0f}; '
-            f'rooms: blip2_server at {self.address}, margin {rm["margin"]}, T {self.T}')
+            + (f'objects: sam3_server at {self.sam3_address}' if self.struct else
+               f'rooms: blip2_server at {self.address}, margin {rm["margin"]}, T {self.T}'))
 
     # -- inputs ---------------------------------------------------------------------------------
     def _connect(self):
@@ -210,6 +221,45 @@ class FloorSwitchNode(Node):
             return None
         return np.asarray(hdr['scores'], dtype=np.float64), pts, conf
 
+    # -- SAM3 object scores (S2 model) ----------------------------------------------------------
+    def _rgb_at(self, t):
+        with self.lock:
+            keys = [k for k in sorted(self.rgb) if k <= round(t * 1e9) + 10 ** 6]
+            return self.rgb[keys[-1]] if keys else None
+
+    def _obj_worker(self):
+        ctx_sock = None
+        while rclpy.ok():
+            try:
+                k, rgb = self.obj_jobs.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if ctx_sock is None:
+                ctx_sock = self.ctx.socket(zmq.REQ)
+                ctx_sock.setsockopt(zmq.LINGER, 0)
+                ctx_sock.connect(self.sam3_address)
+            if rgb.encoding != 'rgb8':
+                self.get_logger().error(f'expected rgb8, got {rgb.encoding}', throttle_duration_sec=10.0)
+                continue
+            img = np.frombuffer(rgb.data, dtype=np.uint8).reshape(rgb.height, -1)[:, :3 * rgb.width]
+            ctx_sock.send_multipart([json.dumps({'op': 'scores', 'width': rgb.width, 'height': rgb.height,
+                                                 'prompts': {o: obj_prompt(o) for o in OBJECTS}}).encode(),
+                                     np.ascontiguousarray(img).tobytes()])
+            if not ctx_sock.poll(15000):
+                self.get_logger().warn(f'no answer from sam3_server at {self.sam3_address} (scores); retrying',
+                                       throttle_duration_sec=5.0)
+                ctx_sock.close(0)
+                ctx_sock = None
+                continue
+            hdr = json.loads(ctx_sock.recv_multipart()[0].decode())
+            if 'error' in hdr:
+                self.get_logger().error(f"sam3_server error: {hdr['error']}", throttle_duration_sec=5.0)
+                continue
+            sc = [float(hdr['scores'].get(o, 0.0)) for o in OBJECTS]
+            sc = [v if v >= 0.05 else 0.0 for v in sc]
+            with self.lock:
+                self.objmap.add(k, sc)
+
     # -- decision times -------------------------------------------------------------------------
     def _worker(self):
         while rclpy.ok():
@@ -242,8 +292,22 @@ class FloorSwitchNode(Node):
         x = self.feats.step(fg, inst, vm, actions)
         z = fg.get('z_r')
         climbing = bool(vm.get('climbing'))
-        hist, sims = None, None
-        if z is not None:
+        hist, sims, objs = None, None, None
+        if self.struct:
+            if z is not None:
+                with self.lock:
+                    k = self.objmap.track(z, climbing)
+                    due = self.objmap.due(t, k, climbing)
+                if due:
+                    rgb = self._rgb_at(t)
+                    if rgb is not None:
+                        try:
+                            self.obj_jobs.put_nowait((k, rgb))
+                        except queue.Full:
+                            self.get_logger().warn('object frames skipped (sam3 behind)', throttle_duration_sec=10.0)
+                with self.lock:
+                    objs = self.objmap.value(z)
+        elif z is not None:
             fr = self._frame(t)
             if fr is None:
                 self.rooms.update(np.zeros(len(PROMPTS)), np.zeros((0, 3)), np.zeros(0), z, climbing)
@@ -254,7 +318,10 @@ class FloorSwitchNode(Node):
         p = logit = None
         floor = None
         if x is not None:
-            p, logit = self.model.p(np.concatenate([x, hist]), self.feats.target)
+            if self.struct:
+                p, logit = self.model.p(x, objs if objs is not None else np.zeros(len(OBJECTS)), self.feats.target)
+            else:
+                p, logit = self.model.p(np.concatenate([x, hist]), self.feats.target)
             floor = self.feats.ft.find(z)
         stairs = stair_distance(fg)
         tracking = bool(fg.get('tracking_target'))
@@ -271,7 +338,8 @@ class FloorSwitchNode(Node):
             self.recorder.record('step', **out, fg_t=fg.get('t'),
                                  x=None if x is None else [round(float(v), 5) for v in x],
                                  rooms=None if hist is None else [round(float(v), 5) for v in hist],
-                                 sims=None if sims is None else [round(float(v), 5) for v in sims])
+                                 sims=None if sims is None else [round(float(v), 5) for v in sims],
+                                 objs=None if objs is None else [round(float(v), 4) for v in objs])
 
 
     def _markers(self, fg, out):
