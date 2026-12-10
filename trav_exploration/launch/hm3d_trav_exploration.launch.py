@@ -48,6 +48,9 @@ def generate_launch_description():
         # 2.9999...), i.e. 0.10 m in effect: paths ran 0.08 m into the walls on the stairs. 0.16 (3
         # cells) once closed half the treads of the narrow stairs of 00803 (71 % -> 50 %
         # traversable): to be checked there.
+        DeclareLaunchArgument('target_goal_fallback', default_value='false',
+                              description='voxel_map/target_goal: without a candidate that keeps the goal '
+                                          'clearance, the one farthest from obstacles (ISE-Nav goto; not in the paper)'),
         DeclareLaunchArgument('inflation_radius', default_value='0.18',
                               description='O_inf radius (voxel_mapper robot_radius); body 0.18 m (Habitat ObjectNav agent)'),
         DeclareLaunchArgument('segmentation', default_value='gt', choices=['gt', 'sam3'],
@@ -139,6 +142,8 @@ def generate_launch_description():
                      # cells whose centre is within it (disk of 3.6 cells at 0.05 m). (A doorway the
                      # navmesh agent just fits through may keep no traversable cell.)
                      'robot_radius': ParameterValue(LaunchConfiguration('inflation_radius'), value_type=float),
+                     'target_goal_fallback': ParameterValue(LaunchConfiguration('target_goal_fallback'),
+                                                            value_type=bool),
                      'h_max': 0.88,            # = habitat_server --agent-height (Habitat ObjectNav)
                      # body = habitat_server --agent-radius: mark_tight closes cells closer than
                      # this to obstacles at a guard stop; left at 0.25 it closed passages the

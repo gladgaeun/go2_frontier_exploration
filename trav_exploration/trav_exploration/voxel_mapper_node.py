@@ -388,6 +388,9 @@ class VoxelMapperNode(Node):
         # from O_inf, as frontier_goal_node's goals on trav_grid did (clear_cells: more than
         # ceil(clearance / res) cells): d_obs (eq. 16, O_inf distance + robot radius) above it
         self.goal_clearance = float(p('goal_clearance', 0.18).value)
+        # voxel_map/target_goal only (ISE-Nav's goto; off for TravExplorer, not in the paper): with
+        # no candidate that keeps goal_clearance, the reachable one farthest from O_inf
+        self.target_goal_fallback = bool(p('target_goal_fallback', False).value)
         self.create_subscription(Int64, 'voxel_map/frontier_failed',
                                  lambda m: self._defer(lambda: self._on_failed(m)), 10,
                                  callback_group=self.requests_group)
@@ -752,7 +755,12 @@ class VoxelMapperNode(Node):
         src = (request.source.x, request.source.y, request.source.z)
         pts = np.array([(q.x, q.y, q.z) for q in request.points])
         r = g.target_goal(src, pts, r_min=request.r_min, r_goal=request.r_goal, k_min=max(1, request.k_min),
-                          min_d_obs=self._min_d_obs() if self.goal_clearance > 0.0 else 0.0)
+                          min_d_obs=self._min_d_obs() if self.goal_clearance > 0.0 else 0.0,
+                          clear_fallback=self.target_goal_fallback)
+        if r['fallback']:
+            self.get_logger().info(f'[target_goal] no candidate keeps the goal clearance ({r["n_ring"]} '
+                                   f'near the object): the one farthest from O_inf, d_obs '
+                                   f'{g.d_obs[r["node"]]:.2f} m')
         response.n_near, response.n_ring = r['n_near'], r['n_ring']
         response.n_clear, response.n_reach = r['n_clear'], r['n_reach']
         response.found = r['node'] >= 0

@@ -486,6 +486,41 @@ def test_target_goal_keeps_the_goal_clearance():
     assert r['n_clear'] <= r_all['n_clear']
 
 
+def test_target_goal_clear_fallback_is_off_by_default():
+    m = _room()
+    g = _graph(m)
+    pts = _object(-1.0, 2.2)
+    r = g.target_goal((0.0, 0.0, 0.0), pts, r_goal=0.75, min_d_obs=10.0)     # no node keeps 10 m
+    assert r['node'] < 0 and r['n_ring'] > 0 and r['n_clear'] == 0 and not r['fallback']
+    # with a clearance some nodes keep, the fallback changes nothing
+    r0 = g.target_goal((0.0, 0.0, 0.0), pts, r_goal=0.75)
+    r1 = g.target_goal((0.0, 0.0, 0.0), pts, r_goal=0.75, clear_fallback=True)
+    assert r1['node'] == r0['node'] and not r1['fallback']
+
+
+def test_target_goal_clear_fallback_takes_the_node_farthest_from_obstacles():
+    m = _room()
+    g = _graph(m)
+    pts = _object(-1.0, 2.2)
+    r = g.target_goal((0.0, 0.0, 0.0), pts, r_goal=0.75, min_d_obs=10.0, clear_fallback=True)
+    assert r['node'] >= 0 and r['fallback'] and np.isfinite(r['J']) and r['n_clear'] == 0
+    p = g.positions()[r['node']]
+    d = np.hypot(pts[:, 0] - p[0], pts[:, 1] - p[1])
+    assert 0.35 <= d.min() <= 0.75 and (d <= 0.75).sum() >= 3          # still next to the object
+    # the largest d_obs among the reachable candidates
+    pos = g.positions()
+    z0 = pts[:, 2].min()
+    cand = []
+    for i in range(g.n):
+        dd = np.hypot(pts[:, 0] - pos[i, 0], pts[:, 1] - pos[i, 1])
+        if z0 - 1.5 <= pos[i, 2] <= z0 + 0.3 and 0.35 <= dd.min() <= 0.75 and (dd <= 0.75).sum() >= 3:
+            cand.append(i)
+    s = g.node((0.0, 0.0, 0.0), 0.6)
+    dist = g._search(s)[0]
+    reach = [i for i in cand if np.isfinite(dist[i])]
+    assert np.isclose(g.d_obs[r['node']], max(g.d_obs[i] for i in reach))
+
+
 def test_clear_node_moves_a_goal_off_o_inf():
     m = _room()
     g = _graph(m)
