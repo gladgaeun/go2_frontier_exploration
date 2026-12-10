@@ -316,7 +316,7 @@ class SupportGraph:
         return int(cand[np.argmin(np.hypot(pos[cand, 0] - p[0], pos[cand, 1] - p[1]))])
 
     def target_goal(self, source, pts, r_min=0.35, r_goal=0.75, k_min=3, min_d_obs=0.0,
-                    below=1.5, above=0.3, source_radius=0.6):
+                    below=1.5, above=0.3, source_radius=0.6, clear_fallback=False):
         """Goal node for a target object (O_tar) on the support graph: among the nodes from which
         at least k_min of its points lie within r_goal (xy), none closer than r_min (not in the
         object), at most `below` under and `above` over its lowest point (the floor it stands on,
@@ -324,9 +324,13 @@ class SupportGraph:
         Nodes are M_trav voxels at their own height: the floor around the object as the 3-D map
         holds it, not the slice of trav_grid at z_r (00813: the floor 15 cm under z_r was not on
         trav_grid, and no chair had a free cell near it).
-        Returns dict(node, J, n_near, n_ring, n_clear, n_reach): node -1 when none is reachable,
-        the counts tell at which condition the candidates ran out."""
-        out = dict(node=-1, J=float('inf'), n_near=0, n_ring=0, n_clear=0, n_reach=0)
+        clear_fallback (off by default; not in the paper, for ISE-Nav's goto): when no candidate
+        keeps min_d_obs (an object in a narrow space, CoIN val_seen 525 desk / 1329 cabinet: 80-118
+        candidates, none with the clearance), the reachable candidate farthest from the obstacles
+        (largest d_obs, then the cheapest) instead of none; 'fallback' is True then.
+        Returns dict(node, J, n_near, n_ring, n_clear, n_reach, fallback): node -1 when none is
+        reachable, the counts tell at which condition the candidates ran out."""
+        out = dict(node=-1, J=float('inf'), n_near=0, n_ring=0, n_clear=0, n_reach=0, fallback=False)
         pts = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
         if self.n == 0 or not len(pts):
             return out
@@ -348,10 +352,21 @@ class SupportGraph:
         out['n_ring'] = int(ring.size)
         clear = ring[self.d_obs[ring] >= min_d_obs]
         out['n_clear'] = int(clear.size)
-        if not clear.size:
+        fallback = clear_fallback and not clear.size and ring.size > 0
+        if not clear.size and not fallback:
             return out
         s = self.node(source, source_radius)
         if s < 0:
+            return out
+        if fallback:
+            dist = self._search(s)[0][ring]
+            ok = np.isfinite(dist)
+            out['n_reach'] = int(ok.sum())
+            if ok.any():
+                d_obs = np.where(ok, self.d_obs[ring], -np.inf)
+                best = np.flatnonzero(d_obs >= d_obs.max() - 1e-9)
+                b = int(best[np.argmin(dist[best])])
+                out['node'], out['J'], out['fallback'] = int(ring[b]), float(dist[b]), True
             return out
         dist = self._search(s)[0][clear]
         ok = np.isfinite(dist)
